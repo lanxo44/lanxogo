@@ -1,0 +1,5 @@
+checker_linux
+checker.exe
+checker-api-linux
+*.exe
+*.log

